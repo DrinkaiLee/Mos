@@ -34,6 +34,22 @@
   <a href="https://github.com/Caldis/Mos/discussions">Discussions</a>
 </p>
 
+## 本分支的滚轮优化
+
+此仓库基于 [Caldis/Mos](https://github.com/Caldis/Mos) 开发。主分支包含下列优化，基于 4.4.1 的版本保存在 [optimized-4.4.1](https://github.com/DrinkaiLee/Mos/tree/optimized-4.4.1) 分支。上方下载链接指向上游官方版本。本仓库提供源码。
+
+| 使用场景 | 操作与效果 |
+| --- | --- |
+| 横向滚动 | 按住 **Shift** 滚动。松键后，剩余位移沿水平方向完成。下一次普通滚动恢复纵向，避免回弹或串轴。 |
+| Lightroom Classic | 放大照片后，滚轮上下平移，**Shift + 滚轮** 左右平移。每帧按实际位移更新滚动量，避免把一整格滚轮的距离重复应用到每一帧。 |
+| WPS PDF 平移与浏览 | **Shift** 横滚保留左右方向。**Option** 使用 Mos 的 5 倍加速，**Command** 临时关闭平滑。后两项会按实际热键绑定处理，避免 WPS 忽略滚轮输入。 |
+| WPS PDF 缩放 | 按住 **Control** 滚动。单次输入按约 20 个百分点计算，150 毫秒内同向续滚按约 25 个百分点计算。先响应第一步，再以 40 毫秒间隔补足，连续输入会合并。 |
+| 菜单栏 | 保留 Mos 名称和常用菜单，隐藏 Monitor、HID++、Toast 三个调试入口。 |
+
+**适用范围**　以上操作以普通鼠标、默认快捷键和开启平滑滚动为准。WPS 适配按应用标识匹配，可能同时影响其他 WPS 视图。缩放沿用 WPS 的滚轮处理，实际显示比例由 WPS 决定。触控板手势保持原样。
+
+**验证**　已用 Swift 编译应用源码，并通过离线滚轮事件检查和四轮配对性能测试。完整 Xcode 测试尚未在本机运行。
+
 <p align="center">
   <img src="assets/readme/zh-cn/application-settings.png" alt="Mos 按应用配置滚动" width="920">
 </p>

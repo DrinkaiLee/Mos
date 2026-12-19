@@ -34,6 +34,22 @@
   <a href="https://github.com/Caldis/Mos/discussions">Discussions</a>
 </p>
 
+## Wheel improvements in this fork
+
+This fork of [Caldis/Mos](https://github.com/Caldis/Mos) includes the changes below on master. The [optimized-4.4.1](https://github.com/DrinkaiLee/Mos/tree/optimized-4.4.1) branch preserves the version based on 4.4.1. The download link above points to official upstream releases. This repository provides source code.
+
+| Where | What changes |
+| --- | --- |
+| Horizontal scrolling | Hold **Shift** and scroll. Releasing Shift lets the current motion finish horizontally. The next ordinary wheel input scrolls vertically. |
+| Lightroom Classic | Zoom in, then use the wheel to pan vertically or **Shift + wheel** to pan horizontally. Each frame reports its own movement so apps avoid counting a full wheel notch on every frame. |
+| WPS PDF navigation | **Shift** preserves both horizontal directions. **Option** applies the 5× Dash multiplier and **Command** bypasses smoothing. Mos respects Dash and Block bindings and removes the corresponding modifier from the wheel event WPS receives. |
+| WPS PDF zoom | Use **Control + wheel** for about 20 percentage points per input, or 25 for another input in the same direction within 150 ms. The first step is immediate. Further steps follow at 40 ms intervals and rapid inputs merge. |
+| Menu bar | The app keeps the Mos name and hides the Monitor, HID++ and Toast debug entries. |
+
+**Scope**　These examples assume a conventional mouse wheel, default shortcuts and smoothing enabled. The WPS rules match the app identifier and may affect other views in WPS. WPS handles wheel zoom and determines the displayed percentage. Trackpad gestures are unchanged.
+
+**Verification**　The app sources compiled with Swift. Offline wheel-event checks and a four-round paired benchmark passed. The full Xcode suite has yet to run locally.
+
 <p align="center">
   <img src="assets/readme/en-us/application-settings.png" alt="Mos per-app scroll settings" width="920">
 </p>
