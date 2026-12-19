@@ -16,6 +16,32 @@ enum ScrollRoute {
     case adapter(ScrollAdapterRoute)
 }
 
+// WPS rounds wheel zoom to whole percentage points (10 continuous wheel points).
+// Merge rapid inputs into a single short tail instead of queuing animations.
+struct WPSZoomSteps {
+    private var remaining: Int64 = 0
+    private var count: Int64 = 0
+    var hasMore: Bool { count > 0 }
+
+    mutating func begin(points: Int64) {
+        let increment = points / 10
+        // Offset an unfinished step on reversal, but never keep moving the old way.
+        if remaining.signum() != increment.signum() && abs(remaining) >= abs(increment) {
+            remaining = 0
+        }
+        remaining += increment
+        count = min(4, abs(remaining))
+    }
+
+    mutating func take() -> Int64 {
+        guard hasMore else { return 0 }
+        let step = remaining.signum() * ((abs(remaining) + count - 1) / count)
+        remaining -= step
+        count -= 1
+        return step * 10
+    }
+}
+
 class ScrollCore: ScrollActionPort {
 
     // 单例
@@ -25,6 +51,7 @@ class ScrollCore: ScrollActionPort {
     // 执行状态
     var isActive = false
     // 热键数据
+    private static let dashMultiplier = 5.0
     var dashScroll = false
     var dashAmplification = 1.0
     var toggleScroll = false {
@@ -68,6 +95,7 @@ class ScrollCore: ScrollActionPort {
         _ = refcon
         // Tap 被系统禁用或重启边界时，强制清理 poster 上下文并失效历史异步帧
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            ScrollCore.shared.cancelWPSZoom()
             ScrollPoster.shared.stop(.TrackingEnd)
             return Unmanaged.passUnretained(event)
         }
@@ -106,10 +134,12 @@ class ScrollCore: ScrollActionPort {
         // 无法区分黑苹果, 因为黑苹果的触控板驱动直接模拟鼠标输入
         // 无法区分 Magic Mouse, 因为其滚动特征与内置的 Trackpad 一致
         if scrollEvent.isTrackpad() {
+            cancelWPSZoom()
             return Unmanaged.passUnretained(event)
         }
         // 当事件来自远程桌面，且其发送的事件 isContinuous=1.0，此时跳过本地平滑
         if ScrollUtils.shared.isRemoteSmoothedEvent(event) {
+            cancelWPSZoom()
             return Unmanaged.passUnretained(event)
         }
         // 当鼠标输入, 根据需要执行翻转方向/平滑滚动
@@ -178,6 +208,38 @@ class ScrollCore: ScrollActionPort {
             shouldSmoothHorizontal = false
         }
 
+        var amplification = ScrollCore.shared.dashAmplification
+        if hasVerticalDelta, !hasHorizontalDelta, adapterSink == nil,
+           !event.flags.intersection([.maskControl, .maskCommand, .maskAlternate]).isEmpty,
+           let target = targetRunningApplication, target.bundleIdentifier == Self.wpsBundleID {
+            if shouldSmoothVertical, !ScrollCore.shared.toggleScroll, !ScrollCore.shared.dashScroll,
+               prepareWPSZoom(scrollEvent, bundleIdentifier: target.bundleIdentifier) {
+                ScrollPoster.shared.stopBeforeDirectWheel(targetPID: target.processIdentifier)
+                // WPS may ignore synthetic magnify gestures even if AppKit decodes
+                // them. Always pass the physical Control wheel as the first step.
+                startWPSZoom(event, target: target)
+                return Unmanaged.passUnretained(event)
+            }
+            // Use this wheel's target; Command may have been pressed in another app.
+            let settings = ScrollCore.shared.application
+            if settings != nil || !Options.shared.application.allowlist,
+               ScrollUtils.shared.optionsBlockKey(application: settings)?.modifierMask == .maskCommand,
+               Self.consumeWPSCommand(scrollEvent) {
+                cancelWPSZoom()
+                ScrollPoster.shared.stopBeforeDirectWheel(targetPID: target.processIdentifier)
+                return Unmanaged.passUnretained(event)
+            }
+            // Read the binding for this wheel's target even if Option went down
+            // over another app. WPS must see a plain, already accelerated wheel.
+            if shouldSmoothVertical, !ScrollCore.shared.toggleScroll,
+               Self.isDiscreteWheel(scrollEvent, modifier: .maskAlternate),
+               ScrollUtils.shared.optionsDashKey(application: settings)?.modifierMask == .maskAlternate {
+                amplification = Self.dashMultiplier
+                event.flags.remove(.maskAlternate)
+            }
+        }
+        cancelWPSZoom()
+
         var smoothedY = 0.0
         var smoothedX = 0.0
 
@@ -200,15 +262,18 @@ class ScrollCore: ScrollActionPort {
         let shouldSmoothAny = (smoothedY != 0.0) || (smoothedX != 0.0)
 
         if shouldSmoothAny {
+            let shiftTarget = ScrollCore.shared.toggleScroll && adapterSink == nil && hasVerticalDelta != hasHorizontalDelta
+                ? targetRunningApplication?.bundleIdentifier : nil
             ScrollPoster.shared.update(
                 event: event,
                 duration: duration,
                 y: smoothedY,
                 x: smoothedX,
                 speed: speed,
-                amplification: ScrollCore.shared.dashAmplification,
+                amplification: amplification,
                 route: adapterSink.map { .adapter($0) } ?? .process,
-                targetPID: targetRunningApplication?.processIdentifier
+                targetPID: targetRunningApplication?.processIdentifier,
+                shiftTarget: shiftTarget
             ).tryStart()
         }
 
@@ -236,6 +301,89 @@ class ScrollCore: ScrollActionPort {
         return Unmanaged.passUnretained(event)
     }
     
+    private static let wpsBundleID = "com.kingsoft.wpsoffice.mac"
+
+    private static func isDiscreteWheel(_ wheel: ScrollEvent, modifier: CGEventFlags) -> Bool {
+        let event = wheel.event
+        let modifiers: CGEventFlags = [.maskControl, .maskShift, .maskCommand, .maskAlternate, .maskSecondaryFn]
+        return event.flags.intersection(modifiers) == modifier
+            && event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0
+            && event.getIntegerValueField(.scrollWheelEventScrollPhase) == 0
+            && event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0
+            && wheel.Y.usableValue != 0 && wheel.X.usableValue == 0
+    }
+
+    static func consumeWPSCommand(_ wheel: ScrollEvent) -> Bool {
+        guard isDiscreteWheel(wheel, modifier: .maskCommand) else { return false }
+        // WPS ignores Command-wheel. Consume only the modifier on this wheel,
+        // leaving the physical key and the user's chosen scroll direction intact.
+        wheel.event.flags.remove(.maskCommand)
+        return true
+    }
+
+    private var lastWPSZoom: (time: UInt64, pid: Int64, positive: Bool)?
+    private var zoomSteps = WPSZoomSteps()
+    private var zoomTimer: Timer?
+
+    private func cancelWPSZoom() {
+        guard lastWPSZoom != nil else { return }
+        zoomTimer?.invalidate()
+        zoomTimer = nil
+        zoomSteps = WPSZoomSteps()
+        lastWPSZoom = nil
+    }
+
+    // Only the standard main-run-loop tap enters here. Pass the first step
+    // through synchronously, then send up to three more to the same process.
+    private func startWPSZoom(_ event: CGEvent, target: NSRunningApplication) {
+        guard target.isActive, let template = event.copy() else {
+            cancelWPSZoom() // Keep the original single-step zoom for background windows.
+            return
+        }
+        zoomTimer?.invalidate()
+        zoomTimer = nil
+        zoomSteps.begin(points: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: zoomSteps.take())
+        guard zoomSteps.hasMore else { return }
+        let deadline = DispatchTime.now() + .milliseconds(240)
+        let timer = Timer(timeInterval: 0.040, repeats: true) { [weak self] timer in
+            guard let self = self, self.zoomTimer === timer else { timer.invalidate(); return }
+            guard target.isActive, !target.isTerminated, DispatchTime.now() < deadline,
+                  let frame = template.copy() else { self.cancelWPSZoom(); return }
+            frame.timestamp = DispatchTime.now().uptimeNanoseconds
+            frame.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: self.zoomSteps.take())
+            ScrollUtils.shared.markSyntheticSmoothEvent(frame)
+            frame.postToPid(target.processIdentifier)
+            if !self.zoomSteps.hasMore {
+                timer.invalidate()
+                self.zoomTimer = nil
+            }
+        }
+        zoomTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func prepareWPSZoom(_ wheel: ScrollEvent, bundleIdentifier: String?) -> Bool {
+        guard bundleIdentifier == Self.wpsBundleID, Self.isDiscreteWheel(wheel, modifier: .maskControl) else { return false }
+        let event = wheel.event
+        let now = event.timestamp
+        let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
+        let positive = wheel.Y.usableValue > 0
+        // WPS uses ten continuous points per percentage point. Native zoom
+        // jumps from 200% to 300%; keep individual steps bounded instead.
+        var points = 200.0
+        if let previous = lastWPSZoom, previous.pid == pid,
+           now > previous.time, now - previous.time <= 150_000_000 {
+            if previous.positive == positive { points = 250.0 }
+        } else {
+            cancelWPSZoom()
+        }
+        lastWPSZoom = (now, pid, positive)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: positive ? points : -points)
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        return true
+    }
+
     private func syncTrackpadIdentity() {
         guard #available(macOS 15.0, *) else { return }
         let options = Options.shared
@@ -290,7 +438,7 @@ class ScrollCore: ScrollActionPort {
 
     private func refreshDashState() {
         dashScroll = dashKeyHeld || mosDashActionCount > 0
-        dashAmplification = dashScroll ? 5.0 : 1.0
+        dashAmplification = dashScroll ? Self.dashMultiplier : 1.0
     }
 
     private func refreshToggleState() {
@@ -455,6 +603,7 @@ class ScrollCore: ScrollActionPort {
     // MARK: - 鼠标事件处理
     let mouseLeftEventCallBack: CGEventTapCallBack = { (proxy, type, event, refcon) in
         // 如果点击左键则停止滚动
+        ScrollCore.shared.cancelWPSZoom()
         ScrollPoster.shared.stop()
         return nil
     }
@@ -475,6 +624,7 @@ class ScrollCore: ScrollActionPort {
                 for: .defaultTap
             )
             scrollEventInterceptor?.onRestart = {
+                ScrollCore.shared.cancelWPSZoom()
                 ScrollPoster.shared.stop(.TrackingEnd)
             }
             hotkeyEventInterceptor = try Interceptor(
@@ -505,6 +655,7 @@ class ScrollCore: ScrollActionPort {
     }
     // 停止
     func disable() {
+        cancelWPSZoom()
         dashKeyHeld = false
         toggleKeyHeld = false
         blockKeyHeld = false

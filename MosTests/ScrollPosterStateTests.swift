@@ -92,6 +92,98 @@ final class ScrollPosterStateTests: XCTestCase {
         XCTAssertEqual(result.x, 0.0, accuracy: 1e-10)
     }
 
+    func testWPSShiftWheelPreservesSignedYThroughKeyUpAndResetsForChrome() throws {
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                         wheelCount: 2, wheel1: 1, wheel2: 0, wheel3: 0))
+        event.flags = .maskShift
+        let savedApp = ScrollCore.shared.application
+        let savedSim = Options.shared.scroll.smoothSimTrackpad
+        defer {
+            sut.reset()
+            ScrollCore.shared.application = savedApp
+            Options.shared.scroll.smoothSimTrackpad = savedSim
+        }
+        ScrollCore.shared.application = nil
+        Options.shared.scroll.smoothSimTrackpad = false
+        for sign in [-4.0, 4.0] {
+            for input in [(y: sign, x: 0.0), (y: 0.0, x: sign)] {
+                sut.updateShifting(enable: true)
+                _ = sut.update(event: event, duration: 0.1, y: input.y, x: input.x, speed: 1,
+                               shiftTarget: "com.kingsoft.wpsoffice.mac")
+                for held in [true, false] {
+                    sut.updateShifting(enable: held)
+                    let result = sut.shift(with: input)
+                    XCTAssertEqual(result.y, sign)
+                    XCTAssertEqual(result.x, 0)
+                }
+            }
+        }
+        sut.updateShifting(enable: true)
+        _ = sut.update(event: event, duration: 0.1, y: 4, x: 0, speed: 1, shiftTarget: "com.google.Chrome")
+        XCTAssertEqual(sut.shift(with: (4, 0)).x, 4)
+    }
+
+    func testBothWheelAxesMatchNativePixelFieldsIncludingZero() throws {
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                         wheelCount: 2, wheel1: -3, wheel2: 0, wheel3: 0))
+        for pixels: Int32 in [-42, -19, -6, -1, 0, 1, 6, 16, 22, 42] {
+            for (y, x) in [(pixels, 0), (0, pixels), (pixels, -pixels)] as [(Int32, Int32)] {
+                let native = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                                  wheelCount: 2, wheel1: y, wheel2: x, wheel3: 0))
+                event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(y))
+                event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(x))
+                ScrollPoster.alignWheelFields(event)
+                for field: CGEventField in [.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2,
+                                            .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+                                            .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2] {
+                    XCTAssertEqual(event.getDoubleValueField(field), native.getDoubleValueField(field), accuracy: 0.00002)
+                }
+            }
+        }
+    }
+
+    func testHorizontalShiftKeepsAxisAfterKeyUpAndResetsAtNextWheel() throws {
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                         wheelCount: 2, wheel1: 1, wheel2: 0, wheel3: 0))
+        let savedApp = ScrollCore.shared.application
+        let savedSim = Options.shared.scroll.smoothSimTrackpad
+        defer {
+            sut.reset()
+            ScrollCore.shared.application = savedApp
+            Options.shared.scroll.smoothSimTrackpad = savedSim
+        }
+        ScrollCore.shared.application = nil
+        Options.shared.scroll.smoothSimTrackpad = false
+        for input in [(y: -6.0, x: 0.0), (y: 0.0, x: 6.0)] {
+            sut.updateShifting(enable: true)
+            event.flags = .maskShift
+            _ = sut.update(event: event, duration: 0.1, y: input.y, x: input.x, speed: 1,
+                           shiftTarget: "test.standard")
+            sut.updateShifting(enable: false)
+            XCTAssertEqual(sut.shift(with: input).y, 0)
+            XCTAssertEqual(sut.shift(with: input).x, input.y + input.x)
+        }
+        event.flags = []
+        _ = sut.update(event: event, duration: 0.1, y: 6, x: 0, speed: 1)
+        XCTAssertEqual(sut.shift(with: (6, 0)).y, 6)
+        XCTAssertEqual(sut.shift(with: (6, 0)).x, 0)
+    }
+
+    func testWPSShiftWheelOnlyAppliesToDiscreteShiftAlone() throws {
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                         wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0))
+        let wps = "com.kingsoft.wpsoffice.mac"
+        event.flags = .maskShift
+        XCTAssertTrue(ScrollPoster.needsShiftWheel(event, target: wps, simTrackpad: false))
+        XCTAssertFalse(ScrollPoster.needsShiftWheel(event, target: nil, simTrackpad: false))
+        XCTAssertFalse(ScrollPoster.needsShiftWheel(event, target: wps, simTrackpad: true))
+        event.flags = [.maskShift, .maskControl]
+        XCTAssertFalse(ScrollPoster.needsShiftWheel(event, target: wps, simTrackpad: false))
+        event.flags = .maskShift
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        XCTAssertFalse(ScrollPoster.needsShiftWheel(event, target: wps, simTrackpad: false))
+    }
+
     // MARK: - updateShifting: 切换
 
     func testUpdateShifting_togglesShiftBehavior() {

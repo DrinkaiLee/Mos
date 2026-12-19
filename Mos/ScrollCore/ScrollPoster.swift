@@ -74,11 +74,17 @@ class ScrollPoster {
     private var stateLock = os_unfair_lock_s()
     private let dispatchContext = ScrollDispatchContext.shared
     // 滚动配置快照: 主线程在 update 时捕获, 帧时钟线程只读, 避免热路径跨线程读 Options/ScrollCore
+    private enum WheelMapping: Equatable {
+        case ordinary
+        case horizontal(axisType)
+        case wps(axisType)
+    }
     private struct ConfigSnapshot {
         var simTrackpadEnabled: Bool
         var trackpadSender: Int64?
         var deadZone: Double
         var normalizesTiming = false
+        var wheelMapping: WheelMapping?
     }
     private var config = ConfigSnapshot(simTrackpadEnabled: false, deadZone: 1.0)
     // 主线程访问, 无需锁
@@ -91,7 +97,8 @@ class ScrollPoster {
 // MARK: - 滚动数据更新控制
 extension ScrollPoster {
     func update(event: CGEvent, duration: Double, y: Double, x: Double, speed: Double, amplification: Double = 1,
-                route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil) -> Self {
+                route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil,
+                shiftTarget: String? = nil) -> Self {
         guard dispatchContext.capture(event: event, route: route, targetPID: targetPID) else {
             return self
         }
@@ -106,7 +113,23 @@ extension ScrollPoster {
         inputRevision &+= 1
         frameStopScheduled = !clockSessionActive
         // 捕获本次手势的配置快照 (主线程读 Options/ScrollCore, 帧时钟线程只读)
+        let oldMapping = config.wheelMapping
         captureConfigSnapshotLocked()
+        // Bind the axis to this input, so key-up cannot redirect its remaining frames.
+        if let target = shiftTarget, !config.simTrackpadEnabled {
+            let axis: axisType = x != 0 ? .X : .Y
+            config.wheelMapping = Self.needsShiftWheel(event, target: target, simTrackpad: false)
+                ? .wps(axis) : .horizontal(axis)
+        } else if case .process = route, !config.simTrackpadEnabled, !shifting,
+                  event.flags.intersection([.maskShift, .maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty {
+            config.wheelMapping = .ordinary
+        }
+        // The same raw Y input can now address a different axis. Do not
+        // transfer an unfinished horizontal fling into the new vertical one.
+        if let old = oldMapping, let new = config.wheelMapping, old != new {
+            dispatchContext.advanceGeneration()
+            resetMotionLocked()
+        }
         // 更新滚动配置
         self.duration = duration
         // 更新滚动数据
@@ -139,12 +162,47 @@ extension ScrollPoster {
         trackingEndScheduledTime = nil
         return self
     }
+    // WPS PDF treats both signs of unphased continuous X as rightward movement.
+    // Its native Shift + Y path honors the sign. Keep this decision through key-up.
+    static func needsShiftWheel(_ event: CGEvent, target: String?, simTrackpad: Bool) -> Bool {
+        guard target == "com.kingsoft.wpsoffice.mac", !simTrackpad,
+              event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 else { return false }
+        let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskCommand, .maskAlternate, .maskSecondaryFn]
+        return event.flags.intersection(modifiers) == .maskShift
+    }
+
+    // Some clients read deltaX/Y instead of scrollingDeltaX/Y. Derive both from
+    // the emitted pixel frame, never repeat the original wheel notch per frame.
+    static func alignWheelFields(_ event: CGEvent) {
+        alignAxis(event, .scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventPointDeltaAxis1)
+        alignAxis(event, .scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventPointDeltaAxis2)
+    }
+
+    private static func alignAxis(_ event: CGEvent, _ line: CGEventField, _ fixed: CGEventField, _ pixel: CGEventField) {
+        let points = event.getIntegerValueField(pixel)
+        let lines = points / 10
+        event.setIntegerValueField(line, value: lines == 0 ? points.signum() : lines)
+        event.setDoubleValueField(fixed, value: Double(points) / 10)
+        // Setting the integer line field also recomputes the pixel field in Quartz.
+        event.setIntegerValueField(pixel, value: points)
+    }
+
     func updateShifting(enable: Bool) {
         os_unfair_lock_lock(&stateLock)
         shifting = enable
         os_unfair_lock_unlock(&stateLock)
     }
     func shift(with nextValue: ( y: Double, x: Double )) -> (y: Double, x: Double) {
+        switch config.wheelMapping {
+        case .ordinary:
+            return nextValue
+        case .wps(let axis):
+            return (y: axis == .X ? nextValue.x : nextValue.y, x: 0)
+        case .horizontal(let axis):
+            return (y: 0, x: axis == .X ? nextValue.x : nextValue.y)
+        case nil:
+            break
+        }
         // 如果按下 Shift, 则始终将滚动转为横向
         if shifting {
             // 判断哪个轴有值, 有值则赋给 X
@@ -204,15 +262,20 @@ extension ScrollPoster {
     }
 #endif
 
-    private func resetUnlocked() {
-        // 重置数值
-        dispatchContext.clearContext()
+    private func resetMotionLocked() {
         current = ( y: 0.0, x: 0.0 )
         delta = ( y: 0.0, x: 0.0 )
         buffer = ( y: 0.0, x: 0.0 )
         pointAccumulator = ScrollPointAccumulator()
         // 重置插值器
         filter.reset()
+    }
+
+    private func resetUnlocked() {
+        // 重置数值
+        dispatchContext.clearContext()
+        config.wheelMapping = nil
+        resetMotionLocked()
         ScrollPhase.shared.reset()
         manualInputEnded = true
         momentumActive = false
@@ -242,6 +305,12 @@ extension ScrollPoster {
             reset()
         }
     }
+    func stopBeforeDirectWheel(targetPID: pid_t) {
+        guard clockSessionActive, let snapshot = dispatchContext.preparePostingSnapshot(),
+              snapshot.targetPID == targetPID, case .process = snapshot.route else { return }
+        stop(.TrackingEnd)
+    }
+
     func endTrackpadSenderSession() {
         guard clockSessionActive, let snapshot = dispatchContext.preparePostingSnapshot(),
               case .process = snapshot.route else { return }
@@ -581,8 +650,22 @@ private extension ScrollPoster {
             snapshot.event.setDoubleValueField(.scrollWheelEventScrollPhase, value: currentPhaseValues.scroll)
             snapshot.event.setDoubleValueField(.scrollWheelEventMomentumPhase, value: currentPhaseValues.momentum)
         }
+        if case .wps(.X) = config.wheelMapping {
+            // Some mouse drivers already swapped the axes. Align the legacy fields too.
+            let event = snapshot.event
+            event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2))
+            event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+        }
         snapshot.event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: v.y)
         snapshot.event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: v.x)
+        switch config.wheelMapping {
+        case .ordinary, .horizontal:
+            Self.alignWheelFields(snapshot.event)
+        case .wps, nil:
+            break
+        }
         // 是否连续滚动: 始终为 1.0
         snapshot.event.setDoubleValueField(.scrollWheelEventIsContinuous, value: 1.0)
         if let sender = config.trackpadSender {

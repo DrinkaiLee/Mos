@@ -29,6 +29,122 @@ final class ScrollEventTests: XCTestCase {
         return event
     }
 
+    func testWPSCommandWheelOnlyConsumesCommandOnDiscreteVerticalInput() throws {
+        let event = try XCTUnwrap(makeScrollEvent(deltaAxis1: -1, ptDeltaAxis1: -10))
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+        event.flags = [.maskCommand, .maskAlphaShift]
+        XCTAssertTrue(ScrollCore.consumeWPSCommand(ScrollEvent(with: event)))
+        XCTAssertEqual(event.flags, .maskAlphaShift)
+        XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventDeltaAxis1), -1)
+        XCTAssertEqual(event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1), -10)
+        for flags: CGEventFlags in [[.maskCommand, .maskShift], [.maskCommand, .maskControl],
+                                    [.maskCommand, .maskAlternate], .maskControl] {
+            event.flags = flags
+            XCTAssertFalse(ScrollCore.consumeWPSCommand(ScrollEvent(with: event)))
+            XCTAssertEqual(event.flags, flags)
+        }
+        event.flags = .maskCommand
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        XCTAssertFalse(ScrollCore.consumeWPSCommand(ScrollEvent(with: event)))
+        XCTAssertEqual(event.flags, .maskCommand)
+    }
+
+    func testWPSZoomSingleNotchAndFastContinuation() {
+        for sign: Int64 in [-1, 1] {
+            var steps = WPSZoomSteps()
+            steps.begin(points: sign * 200)
+            for _ in 0..<4 { XCTAssertEqual(steps.take(), sign * 50) }
+            XCTAssertFalse(steps.hasMore)
+            steps.begin(points: sign * 250)
+            for expected: Int64 in [70, 60, 60, 60] { XCTAssertEqual(steps.take(), sign * expected) }
+            XCTAssertFalse(steps.hasMore)
+        }
+    }
+
+    func testWPSZoomMergesRapidNotchesAndReversesImmediately() {
+        var steps = WPSZoomSteps()
+        steps.begin(points: 200)
+        XCTAssertEqual(steps.take(), 50)
+        steps.begin(points: -200)
+        var total: Int64 = 50
+        for _ in 0..<4 {
+            let step = steps.take()
+            XCTAssertTrue(step < 0)
+            total += step
+        }
+        XCTAssertEqual(total, 0)
+        for _ in 0..<30 {
+            steps.begin(points: 250)
+            total += steps.take()
+        }
+        for _ in 0..<3 { total += steps.take() }
+        XCTAssertEqual(total, 7500)
+        XCTAssertFalse(steps.hasMore)
+        for _ in 0..<4 {
+            steps.begin(points: 250)
+            _ = steps.take()
+        }
+        steps.begin(points: -200)
+        XCTAssertTrue(steps.take() < 0)
+    }
+
+    func testWPSControlZoomUsesOneBoundedStepAfterReversal() throws {
+        for delta: Int64 in [-16, -1, 1, 16] {
+            let event = try XCTUnwrap(makeScrollEvent(deltaAxis1: delta))
+            event.flags = .maskControl
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+            let wheel = ScrollEvent(with: event)
+            ScrollEvent.reverseY(wheel)
+            XCTAssertTrue(ScrollCore().prepareWPSZoom(wheel, bundleIdentifier: "com.kingsoft.wpsoffice.mac"))
+            XCTAssertEqual(event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1), delta > 0 ? -200 : 200)
+            XCTAssertEqual(event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1), 0)
+            XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventIsContinuous), 1)
+            XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventDeltaAxis1), -delta)
+            XCTAssertEqual(event.flags, .maskControl)
+            XCTAssertEqual(event.type, .scrollWheel)
+            XCTAssertFalse(ScrollUtils.shared.isSyntheticSmoothEvent(event))
+        }
+    }
+
+    func testWPSZoomCadenceResetsForReversalPauseAndTargetChange() throws {
+        let core = ScrollCore()
+        func zoom(_ ms: UInt64, _ line: Int64, pid: Int64 = 42) throws -> Double {
+            let event = try XCTUnwrap(makeScrollEvent(deltaAxis1: line))
+            event.timestamp = ms * 1_000_000
+            event.flags = .maskControl
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+            XCTAssertTrue(core.prepareWPSZoom(ScrollEvent(with: event), bundleIdentifier: "com.kingsoft.wpsoffice.mac"))
+            return event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+        }
+        XCTAssertEqual(try zoom(1000, 1), 200)
+        XCTAssertEqual(try zoom(1150, 1), 250)
+        XCTAssertEqual(try zoom(1190, -1), -200)
+        XCTAssertEqual(try zoom(1230, -1), -250)
+        XCTAssertEqual(try zoom(1381, -1), -200)
+        XCTAssertEqual(try zoom(1390, -1, pid: 43), -200)
+        XCTAssertEqual(try zoom(1300, -1, pid: 43), -200)
+    }
+
+    func testWPSControlZoomLeavesOtherInputAlone() throws {
+        let wps = "com.kingsoft.wpsoffice.mac"
+        let event = try XCTUnwrap(makeScrollEvent(deltaAxis1: 1, ptDeltaAxis1: 8))
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+        for flags: CGEventFlags in [[], .maskShift, [.maskControl, .maskShift], [.maskControl, .maskCommand]] {
+            event.flags = flags
+            XCTAssertFalse(ScrollCore().prepareWPSZoom(ScrollEvent(with: event), bundleIdentifier: wps))
+        }
+        event.flags = .maskControl
+        XCTAssertFalse(ScrollCore().prepareWPSZoom(ScrollEvent(with: event), bundleIdentifier: "com.google.Chrome"))
+        for field: CGEventField in [.scrollWheelEventIsContinuous, .scrollWheelEventScrollPhase,
+                                    .scrollWheelEventMomentumPhase, .scrollWheelEventDeltaAxis2] {
+            event.setIntegerValueField(field, value: 1)
+            XCTAssertFalse(ScrollCore().prepareWPSZoom(ScrollEvent(with: event), bundleIdentifier: wps))
+            event.setIntegerValueField(field, value: 0)
+        }
+        XCTAssertEqual(event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1), 8)
+    }
+
     // MARK: - initEvent: 优先级 (scrollPt > scrollFixPt > scrollFix)
 
     func testInitEvent_prefersPtOverFixPt() throws {
