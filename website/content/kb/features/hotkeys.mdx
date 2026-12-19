@@ -18,9 +18,20 @@ Each hotkey supports re-recording to another key or a mouse button, and
 supports clearing. Clearing resolves conflicts with application shortcuts.
 
 <Callout>
-  Keeping Block on Command preserves zoom gestures: Command+scroll zooming
-  keeps working as the application designed it.
+  Keeping Block on Command normally preserves an application's Command-wheel
+  zoom shortcut. This fork handles WPS separately as described below.
 </Callout>
+
+## WPS behavior in this fork
+
+With the default shortcuts and a conventional mouse wheel, try these actions in WPS PDF.
+
+- **Shift** pans a zoomed page horizontally. Mos keeps the signed input on the axis WPS expects through key release.
+- **Control** zooms when vertical smoothing is on. The first step is immediate, followed by up to three more at 40 ms intervals. Rapid inputs merge and pending steps stop when WPS loses focus.
+- When **Option** is bound to Dash, Mos applies acceleration and strips the Option flag from the wheel event delivered to WPS.
+- When **Command** is bound to Block, Mos skips smoothing and removes Command from the wheel event delivered to WPS.
+
+The rules match the WPS app identifier and can affect other views in the same app. Trackpad input follows the original path.
 
 ## Per-app hotkeys
 

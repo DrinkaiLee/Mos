@@ -52,7 +52,7 @@ final class ScrollDispatchContext {
         let phaseValues: (scroll: Double, momentum: Double)?
         let includesGestureCompanions: Bool
         let trackpadSender: Int64?
-        var alignHorizontalWheel = false
+        var wheelMapping: ScrollPoster.WheelMapping? = nil
     }
 
     private struct SnapshotState {
@@ -324,10 +324,20 @@ final class ScrollDispatchContext {
             event.setDoubleValueField(.scrollWheelEventScrollPhase, value: phase.scroll)
             event.setDoubleValueField(.scrollWheelEventMomentumPhase, value: phase.momentum)
         }
+        if case .wps(.X) = request.wheelMapping {
+            // The working event is reused. Always read the signed notch from the immutable template.
+            event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: context.template.getIntegerValueField(.scrollWheelEventDeltaAxis2))
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: context.template.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2))
+            event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+        }
         event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: request.y)
         event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: request.x)
-        if request.alignHorizontalWheel {
-            Self.alignHorizontalWheelFields(event)
+        switch request.wheelMapping {
+        case .ordinary, .horizontal:
+            Self.alignWheelFields(event)
+        case .wps, nil:
+            break
         }
         if let sender = request.trackpadSender {
             TrackpadEventField.setDeviceFields(
@@ -348,17 +358,20 @@ final class ScrollDispatchContext {
         recordPostedFrame()
     }
 
-    // Clients reading deltaX/Y must see the same direction and distance as
-    // scrollingDeltaX/Y. Derive legacy fields from each quantized pixel frame.
-    private static func alignHorizontalWheelFields(_ event: CGEvent) {
-        let points = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+    // Some clients read deltaX/Y instead of scrollingDeltaX/Y. Derive both from
+    // the emitted pixel frame, never repeat the original wheel notch per frame.
+    static func alignWheelFields(_ event: CGEvent) {
+        alignAxis(event, .scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventPointDeltaAxis1)
+        alignAxis(event, .scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventPointDeltaAxis2)
+    }
+
+    private static func alignAxis(_ event: CGEvent, _ line: CGEventField, _ fixed: CGEventField, _ pixel: CGEventField) {
+        let points = event.getIntegerValueField(pixel)
         let lines = points / 10
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lines == 0 ? points.signum() : lines)
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(points) / 10)
-        // Quartz rewrites the pixel field when the integer line field changes.
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: points)
+        event.setIntegerValueField(line, value: lines == 0 ? points.signum() : lines)
+        event.setDoubleValueField(fixed, value: Double(points) / 10)
+        // Setting the integer line field also recomputes the pixel field in Quartz.
+        event.setIntegerValueField(pixel, value: points)
     }
 
     private func postGestureCompanions(for snapshot: PostingSnapshot) {

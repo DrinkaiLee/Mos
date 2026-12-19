@@ -110,14 +110,17 @@ class ScrollPoster {
     private var scrollPhase: ScrollPhase { ScrollPhase.shared }
 #endif
     // 滚动配置快照: 主线程在 update 时捕获, 帧时钟线程只读, 避免热路径跨线程读 Options/ScrollCore
+    enum WheelMapping: Equatable {
+        case ordinary
+        case horizontal(axisType)
+        case wps(axisType)
+    }
     private struct ConfigSnapshot {
         var simTrackpadEnabled: Bool
         var trackpadSender: Int64?
         var deadZone: Double
         var normalizesTiming = false
-        // Capture Toggle at input time for single-axis wheels. Adapters and
-        // simulated trackpads keep their existing live modifier handling.
-        var convertWheelToHorizontal: Bool?
+        var wheelMapping: WheelMapping?
     }
     private var config = ConfigSnapshot(simTrackpadEnabled: false, deadZone: 1.0)
     // 主线程访问, 无需锁
@@ -130,7 +133,8 @@ class ScrollPoster {
 // MARK: - 滚动数据更新控制
 extension ScrollPoster {
     func update(event: CGEvent, duration: Double, y: Double, x: Double, speed: Double, amplification: Double = 1,
-                route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil) -> Self {
+                route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil,
+                shiftTarget: String? = nil) -> Self {
         guard let capturedContext = dispatchContext.captureContext(event: event, route: route, targetPID: targetPID) else {
             return self
         }
@@ -151,17 +155,22 @@ extension ScrollPoster {
         activeTargetPID = resolvedPID
         activeIsProcessRoute = isProcessRoute
         // 捕获本次手势的配置快照 (主线程读 Options/ScrollCore, 帧时钟线程只读)
-        let wasConverted = config.convertWheelToHorizontal == true
+        let previous = config.wheelMapping
         captureConfigSnapshotLocked()
-        if isProcessRoute, !config.simTrackpadEnabled, (y != 0) != (x != 0) {
-            let convert = shifting && y != 0
-            config.convertWheelToHorizontal = convert
-            if wasConverted != convert {
-                // A new output axis must not inherit the previous wheel's tail.
-                delta = (0, 0)
-                filter.reset()
-                pointAccumulator = ScrollPointAccumulator()
+        if isProcessRoute && !config.simTrackpadEnabled {
+            if shifting && (y != 0) != (x != 0) {
+                let source: axisType = x != 0 ? .X : .Y
+                config.wheelMapping = Self.needsShiftWheel(event, target: shiftTarget, simTrackpad: false)
+                    ? .wps(source) : .horizontal(source)
+            } else if event.flags.intersection([.maskShift, .maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty {
+                config.wheelMapping = .ordinary
             }
+        }
+        if let old = previous, let new = config.wheelMapping, old != new {
+            // Prevent the old axis from carrying its pending motion into a new one.
+            delta = (0, 0)
+            filter.reset()
+            pointAccumulator = ScrollPointAccumulator()
         }
         // 更新滚动配置
         self.duration = duration
@@ -197,14 +206,32 @@ extension ScrollPoster {
         dispatchBatch(pendingFrames)
         return self
     }
+    // WPS PDF treats both signs of unphased continuous X as rightward movement.
+    // Its native Shift + Y path honors the sign. Keep this decision through key-up.
+    static func needsShiftWheel(_ event: CGEvent, target: String?, simTrackpad: Bool) -> Bool {
+        guard target == "com.kingsoft.wpsoffice.mac", !simTrackpad,
+              event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 else { return false }
+        let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskCommand, .maskAlternate, .maskSecondaryFn]
+        return event.flags.intersection(modifiers) == .maskShift
+    }
+
     func updateShifting(enable: Bool) {
         os_unfair_lock_lock(&stateLock)
         shifting = enable
         os_unfair_lock_unlock(&stateLock)
     }
     func shift(with nextValue: ( y: Double, x: Double )) -> (y: Double, x: Double) {
-        // Some drivers already convert the input. Leave native X and mixed deltas alone.
-        guard config.convertWheelToHorizontal ?? shifting, nextValue.x == 0 else { return nextValue }
+        switch config.wheelMapping {
+        case .ordinary:
+            return nextValue
+        case .wps(let axis):
+            return (y: axis == .X ? nextValue.x : nextValue.y, x: 0)
+        case .horizontal(let axis):
+            return (y: 0, x: axis == .X ? nextValue.x : nextValue.y)
+        case nil:
+            break
+        }
+        guard shifting, nextValue.x == 0 else { return nextValue }
         return (0, nextValue.y)
     }
     func brake() {
@@ -263,7 +290,7 @@ extension ScrollPoster {
         delta = ( y: 0.0, x: 0.0 )
         buffer = ( y: 0.0, x: 0.0 )
         pointAccumulator = ScrollPointAccumulator()
-        config.convertWheelToHorizontal = nil
+        config.wheelMapping = nil
         activeDispatchContext = nil
         activeTargetPID = 0
         activeIsProcessRoute = true
@@ -298,6 +325,12 @@ extension ScrollPoster {
             reset()
         }
     }
+    func stopBeforeDirectWheel(targetPID: pid_t) {
+        guard clockSessionActive, let snapshot = dispatchContext.currentContext(),
+              snapshot.targetPID == targetPID, case .process = snapshot.route else { return }
+        stop(.TrackingEnd)
+    }
+
     func endTrackpadSenderSession() {
         guard clockSessionActive, let snapshot = dispatchContext.preparePostingSnapshot(),
               case .process = snapshot.route else { return }
@@ -326,7 +359,7 @@ extension ScrollPoster {
         var pendingFrames = PendingFrameBatch(context: stopContext)
         let enableSimTrackpad: Bool
         os_unfair_lock_lock(&stateLock)
-        let endConvertedWheel = config.convertWheelToHorizontal == true
+        let endConvertedWheel = config.wheelMapping != nil
         // 判断是否启用触控板模拟 (读 update 时主线程捕获的快照, 避免跨线程读)
         enableSimTrackpad = config.simTrackpadEnabled
         let plan: ScrollPhase.TransitionPlan
@@ -359,6 +392,8 @@ extension ScrollPoster {
                     // The terminal zero frame must not repeat the original Y notch.
                     snapshot.event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
                     snapshot.event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+                    snapshot.event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+                    snapshot.event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
                 }
                 _ = post(
                     snapshot,
@@ -540,7 +575,7 @@ private extension ScrollPoster {
                 phaseValues: phaseVals,
                 includesGestureCompanions: config.simTrackpadEnabled,
                 trackpadSender: config.trackpadSender,
-                alignHorizontalWheel: config.convertWheelToHorizontal == true
+                wheelMapping: config.wheelMapping
             ))
         }
         scrollPhase.didDeliverFrame()
@@ -669,7 +704,7 @@ private extension ScrollPoster {
                     phaseValues: phaseVals,
                     includesGestureCompanions: config.simTrackpadEnabled,
                     trackpadSender: config.trackpadSender,
-                    alignHorizontalWheel: config.convertWheelToHorizontal == true
+                    wheelMapping: config.wheelMapping
                 ))
                 scrollPhase.didDeliverFrame()
             }
