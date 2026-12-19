@@ -126,9 +126,14 @@ class ScrollPoster {
 
 // MARK: - 滚动数据更新控制
 extension ScrollPoster {
-    func update(event: CGEvent, duration: Double, y: Double, x: Double, speed: Double, amplification: Double = 1,
+    func update(event: CGEvent, duration: Double, y inputY: Double, x inputX: Double, speed: Double, amplification: Double = 1,
                 route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil) -> Self {
-        guard let capturedContext = dispatchContext.captureContext(event: event, route: route, targetPID: targetPID) else {
+        // Bind the axis to the wheel input. Releasing Shift must not redirect its smoothing tail.
+        let (y, x) = shift(with: (inputY, inputX))
+        let converted = inputY != 0 && y == 0
+        guard let capturedContext = dispatchContext.captureContext(
+            event: event, route: route, targetPID: targetPID, convertVerticalToHorizontal: converted
+        ) else {
             return self
         }
         if !clockSessionActive && inputLocation == nil {
@@ -189,18 +194,12 @@ extension ScrollPoster {
         os_unfair_lock_unlock(&stateLock)
     }
     func shift(with nextValue: ( y: Double, x: Double )) -> (y: Double, x: Double) {
-        // 如果按下 Shift, 则始终将滚动转为横向
-        if shifting {
-            // 判断哪个轴有值, 有值则赋给 X
-            // 某些鼠标 (MXMaster/MXAnywhere), 按下 Shift 后会显式转换方向为横向, 此处针对这类转换进行归一化处理
-            if nextValue.y != 0.0 && nextValue.x == 0.0 {
-                return (y: nextValue.x, x: nextValue.y)
-            } else {
-                return (y: nextValue.y, x: nextValue.x)
-            }
-        } else {
-            return (y: nextValue.y, x: nextValue.x)
-        }
+        // Some mice already deliver horizontal input while Shift is held.
+        guard nextValue.y != 0, nextValue.x == 0 else { return nextValue }
+        os_unfair_lock_lock(&stateLock)
+        let convert = shifting
+        os_unfair_lock_unlock(&stateLock)
+        return convert ? (y: 0, x: nextValue.y) : nextValue
     }
     func brake() {
         var pendingFrames = PendingFrameBatch()
@@ -590,9 +589,7 @@ private extension ScrollPoster {
             x: current.x + frame.x
         )
         // 平滑滚动结果
-        let filledValue = filter.fill(with: frame, timing: timing)
-        // 变换滚动结果，将滤波后的插值映射到当前姿态（考虑灵敏度、方向等因素）
-        let shiftedValue = shift(with: filledValue)
+        let shiftedValue = filter.fill(with: frame, timing: timing)
         let now = currentTime(tickTimestamp: tick.timestamp)
         // 检测是否已经超过手动输入的持续时间阈值，准备结束手动阶段
         if !manualInputEnded && lastManualEventTime > 0.0 && now - lastManualEventTime > manualContinuationThreshold {

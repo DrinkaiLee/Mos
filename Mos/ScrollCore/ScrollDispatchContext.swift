@@ -107,7 +107,8 @@ final class ScrollDispatchContext {
         captureContext(event: event, route: route, targetPID: targetPID) != nil
     }
 
-    func captureContext(event: CGEvent, route: Route = .process, targetPID: pid_t? = nil) -> CapturedContext? {
+    func captureContext(event: CGEvent, route: Route = .process, targetPID: pid_t? = nil,
+                        convertVerticalToHorizontal: Bool = false) -> CapturedContext? {
         guard let template = event.copy() else {
 #if DEBUG
             os_unfair_lock_lock(&lock)
@@ -115,6 +116,16 @@ final class ScrollDispatchContext {
             os_unfair_lock_unlock(&lock)
 #endif
             return nil
+        }
+        if convertVerticalToHorizontal, case .process = route {
+            // AppKit exposes fixed deltas separately from the per-frame point deltas.
+            // Set line fields first: Quartz also updates point and fixed fields on these writes.
+            let lines = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+            let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            template.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
+            template.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lines)
+            template.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+            template.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: fixed)
         }
         // session 层事件的目标 pid 为前台应用, 适配器路由由调用方传入
         let pid = targetPID ?? pid_t(event.getIntegerValueField(.eventTargetUnixProcessID))
