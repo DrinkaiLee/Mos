@@ -48,6 +48,8 @@ This fork of [Caldis/Mos](https://github.com/Caldis/Mos) includes the changes be
 
 **Scope**　These examples assume a conventional mouse wheel, default shortcuts and smoothing enabled. The WPS rules match the app identifier and may affect other views in WPS. WPS handles wheel zoom and determines the displayed percentage. Trackpad gestures are unchanged.
 
+**Upstream contribution**　[Caldis/Mos #1112](https://github.com/Caldis/Mos/pull/1112) proposes the general Shift scrolling fix, a regression test and hotkey documentation. The changes to ordinary wheel deltas, WPS shortcuts and the menu remain specific to this fork.
+
 **Verification**　The app sources compiled with Swift. Offline wheel-event checks and a four-round paired benchmark passed. The full Xcode suite has yet to run locally.
 
 <p align="center">
